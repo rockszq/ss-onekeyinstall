@@ -37,8 +37,8 @@ plain='\033[0m'
 cur_dir=$( pwd )
 software=(Shadowsocks-Python ShadowsocksR Shadowsocks-Go Shadowsocks-libev)
 
-libsodium_file="libsodium-1.0.17"
-libsodium_url="https://github.com/jedisct1/libsodium/releases/download/1.0.17/libsodium-1.0.17.tar.gz"
+libsodium_file="libsodium-1.0.18"
+libsodium_url="https://github.com/jedisct1/libsodium/releases/download/1.0.18-RELEASE/libsodium-1.0.18.tar.gz"
 
 mbedtls_file="mbedtls-2.16.0"
 mbedtls_url="https://tls.mbed.org/download/mbedtls-2.16.0-gpl.tgz"
@@ -171,27 +171,48 @@ check_sys(){
     local release=''
     local systemPackage=''
 
-    if [[ -f /etc/redhat-release ]]; then
-        release="centos"
-        systemPackage="yum"
-    elif grep -Eqi "debian|raspbian" /etc/issue; then
-        release="debian"
-        systemPackage="apt"
-    elif grep -Eqi "ubuntu" /etc/issue; then
-        release="ubuntu"
-        systemPackage="apt"
-    elif grep -Eqi "centos|red hat|redhat" /etc/issue; then
-        release="centos"
-        systemPackage="yum"
-    elif grep -Eqi "debian|raspbian" /proc/version; then
-        release="debian"
-        systemPackage="apt"
-    elif grep -Eqi "ubuntu" /proc/version; then
-        release="ubuntu"
-        systemPackage="apt"
-    elif grep -Eqi "centos|red hat|redhat" /proc/version; then
-        release="centos"
-        systemPackage="yum"
+    # Prefer /etc/os-release on modern systemd distributions (Debian 8+, Ubuntu 15.04+, ...).
+    if [ -f /etc/os-release ]; then
+        local ID="" ID_LIKE=""
+        . /etc/os-release
+        case "${ID}" in
+            debian|raspbian)             release="debian"; systemPackage="apt" ;;
+            ubuntu)                      release="ubuntu"; systemPackage="apt" ;;
+            centos|rhel|rocky|almalinux) release="centos"; systemPackage="yum" ;;
+        esac
+        if [ -z "${release}" ]; then
+            case " ${ID_LIKE} " in
+                *debian*|*raspbian*)      release="debian"; systemPackage="apt" ;;
+                *ubuntu*)                 release="ubuntu"; systemPackage="apt" ;;
+                *rhel*|*centos*|*fedora*) release="centos"; systemPackage="yum" ;;
+            esac
+        fi
+    fi
+
+    # Fall back to legacy release files and issue banners.
+    if [ -z "${release}" ]; then
+        if [[ -f /etc/redhat-release ]]; then
+            release="centos"
+            systemPackage="yum"
+        elif grep -Eqi "debian|raspbian" /etc/issue; then
+            release="debian"
+            systemPackage="apt"
+        elif grep -Eqi "ubuntu" /etc/issue; then
+            release="ubuntu"
+            systemPackage="apt"
+        elif grep -Eqi "centos|red hat|redhat" /etc/issue; then
+            release="centos"
+            systemPackage="yum"
+        elif grep -Eqi "debian|raspbian" /proc/version; then
+            release="debian"
+            systemPackage="apt"
+        elif grep -Eqi "ubuntu" /proc/version; then
+            release="ubuntu"
+            systemPackage="apt"
+        elif grep -Eqi "centos|red hat|redhat" /proc/version; then
+            release="centos"
+            systemPackage="yum"
+        fi
     fi
 
     if [[ "${checkType}" == "sysRelease" ]]; then
@@ -557,7 +578,7 @@ install_dependencies(){
         echo -e "[${green}Info${plain}] Checking the EPEL repository complete..."
 
         yum_depends=(
-            unzip gzip openssl openssl-devel gcc python python-devel python-setuptools pcre pcre-devel libtool libevent
+            unzip gzip openssl openssl-devel gcc python3 python3-devel python3-setuptools python3-pip pcre pcre-devel libtool libevent
             autoconf automake make curl curl-devel zlib-devel perl perl-devel cpio expat-devel gettext-devel
             libev-devel c-ares-devel git qrencode
         )
@@ -566,8 +587,13 @@ install_dependencies(){
         done
     elif check_sys packageManager apt; then
         apt_depends=(
-            gettext build-essential unzip gzip python python-dev python-setuptools curl openssl libssl-dev
-            autoconf automake libtool gcc make perl cpio libpcre3 libpcre3-dev zlib1g-dev libev-dev libc-ares-dev git qrencode
+            gettext build-essential unzip gzip
+            python3 python3-dev python3-setuptools python3-pip python-is-python3
+            curl wget ca-certificates openssl libssl-dev
+            autoconf automake libtool gcc make perl cpio pkg-config
+            libpcre2-dev zlib1g-dev libev-dev libc-ares-dev
+            libsodium-dev libmbedtls-dev
+            git qrencode
         )
 
         apt-get -y update
@@ -842,37 +868,45 @@ install_prepare(){
 }
 
 install_libsodium(){
-    if [ ! -f /usr/lib/libsodium.a ]; then
-        cd ${cur_dir}
-        download "${libsodium_file}.tar.gz" "${libsodium_url}"
-        tar zxf ${libsodium_file}.tar.gz
-        cd ${libsodium_file}
-        ./configure --prefix=/usr && make && make install
-        if [ $? -ne 0 ]; then
-            echo -e "[${red}Error${plain}] ${libsodium_file} install failed."
-            install_cleanup
-            exit 1
-        fi
-    else
-        echo -e "[${green}Info${plain}] ${libsodium_file} already installed."
+    # Modern Debian ships libsodium-dev; use it instead of building ancient sources on a current toolchain.
+    if pkg-config --exists libsodium 2>/dev/null \
+        || ldconfig -p 2>/dev/null | grep -qw libsodium \
+        || [ -f /usr/lib/libsodium.a ] \
+        || [ -f /usr/lib/$(uname -m)-linux-gnu/libsodium.a ]; then
+        echo -e "[${green}Info${plain}] libsodium already installed."
+        return 0
+    fi
+    cd ${cur_dir}
+    download "${libsodium_file}.tar.gz" "${libsodium_url}"
+    tar zxf ${libsodium_file}.tar.gz
+    cd ${libsodium_file}
+    ./configure --prefix=/usr && make && make install
+    if [ $? -ne 0 ]; then
+        echo -e "[${red}Error${plain}] ${libsodium_file} install failed."
+        install_cleanup
+        exit 1
     fi
 }
 
 install_mbedtls(){
-    if [ ! -f /usr/lib/libmbedtls.a ]; then
-        cd ${cur_dir}
-        download "${mbedtls_file}-gpl.tgz" "${mbedtls_url}"
-        tar xf ${mbedtls_file}-gpl.tgz
-        cd ${mbedtls_file}
-        make SHARED=1 CFLAGS=-fPIC
-        make DESTDIR=/usr install
-        if [ $? -ne 0 ]; then
-            echo -e "[${red}Error${plain}] ${mbedtls_file} install failed."
-            install_cleanup
-            exit 1
-        fi
-    else
-        echo -e "[${green}Info${plain}] ${mbedtls_file} already installed."
+    # Modern Debian ships libmbedtls-dev; skip fragile ancient source build.
+    if pkg-config --exists mbedtls 2>/dev/null \
+        || ldconfig -p 2>/dev/null | grep -qw libmbedtls \
+        || [ -f /usr/lib/libmbedtls.a ] \
+        || [ -f /usr/lib/$(uname -m)-linux-gnu/libmbedtls.a ]; then
+        echo -e "[${green}Info${plain}] mbedtls already installed."
+        return 0
+    fi
+    cd ${cur_dir}
+    download "${mbedtls_file}-gpl.tgz" "${mbedtls_url}"
+    tar xf ${mbedtls_file}-gpl.tgz
+    cd ${mbedtls_file}
+    make SHARED=1 CFLAGS=-fPIC
+    make PREFIX=/usr install
+    if [ $? -ne 0 ]; then
+        echo -e "[${red}Error${plain}] ${mbedtls_file} install failed."
+        install_cleanup
+        exit 1
     fi
 }
 
@@ -886,7 +920,14 @@ install_shadowsocks_python(){
     fi
 
     cd ${shadowsocks_python_file}
-    python setup.py install --record /usr/local/shadowsocks_python.log
+    # shadowsocks-python 3.0.0 advertises Python 3 support but still references
+    # collections.MutableMapping, which was removed in Python 3.10+ (e.g. Debian 12).
+    if [ -f shadowsocks/lru_cache.py ]; then
+        sed -i 's/\bcollections\.MutableMapping\b/collections.abc.MutableMapping/g' shadowsocks/lru_cache.py
+        grep -q '^import collections\.abc' shadowsocks/lru_cache.py \
+            || sed -i '0,/^import collections/s//import collections\nimport collections.abc/' shadowsocks/lru_cache.py
+    fi
+    python3 -m pip install . --no-build-isolation --no-deps --record /usr/local/shadowsocks_python.log
 
     if [ -f /usr/bin/ssserver ] || [ -f /usr/local/bin/ssserver ]; then
         chmod +x ${shadowsocks_python_init}
@@ -910,6 +951,14 @@ install_shadowsocks_r(){
     cd ${cur_dir}
     tar zxf ${shadowsocks_r_file}.tar.gz
     mv ${shadowsocks_r_file}/shadowsocks /usr/local/
+    # shadowsocksr 3.2.2 uses collections.MutableMapping, removed in Python 3.10+ (e.g. Debian 12).
+    if [ -f /usr/local/shadowsocks/lru_cache.py ]; then
+        sed -i 's/\bcollections\.MutableMapping\b/collections.abc.MutableMapping/g' /usr/local/shadowsocks/lru_cache.py
+        grep -q '^import collections\.abc' /usr/local/shadowsocks/lru_cache.py \
+            || sed -i '0,/^import collections/s//import collections\nimport collections.abc/' /usr/local/shadowsocks/lru_cache.py
+    fi
+    # server.py is executed directly by the init script; ensure it is executable.
+    [ -f /usr/local/shadowsocks/server.py ] && chmod +x /usr/local/shadowsocks/server.py
     if [ -f /usr/local/shadowsocks/server.py ]; then
         chmod +x ${shadowsocks_r_init}
         local service_name=$(basename ${shadowsocks_r_init})
